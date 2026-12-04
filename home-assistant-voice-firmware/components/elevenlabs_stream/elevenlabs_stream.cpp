@@ -137,19 +137,38 @@ static const char* stream_state_to_string(StreamState state) {
 }
 
 
-void ElevenLabsStream::handle_websocket_disconnected() {
-  ESP_LOGI(TAG, "WS_EVENT: WEBSOCKET_EVENT_DISCONNECTED");
-  // Whatever else happened, no connection is being built any more. Missing this would
-  // wedge the component: start_stream would refuse every future call.
-  this->starting_ = false;
-  this->end_call_requested_ = false;
-  this->set_state(StreamState::OFF);
-  ESP_LOGD(TAG, "WS_EVENT: Triggering end events (%zu triggers)", this->on_end_triggers_.size());
-  for (auto *trigger : this->on_end_triggers_) {
-    ESP_LOGD(TAG, "WS_EVENT: Triggering end event at %p", trigger);
-    trigger->trigger();
+// The connection closed. Runs on the main loop (see start_stream).
+//
+// ElevenLabs closes it itself straight after the agent invokes end_call, usually before
+// the farewell has finished playing. This used to only set the state to OFF and fire
+// on_end, from the websocket's task: the microphone kept running, the end_call hang-up
+// in loop() never ran because the state was no longer ON, and when the farewell
+// finished, the speaker callback turned the LEDs back to listening, where they stayed.
+// Now a close is a hang-up like end_call: loop() lets the queued audio play, then
+// stop_stream() stops the microphone and the speaker and fires on_end.
+void ElevenLabsStream::handle_websocket_disconnected_(uint32_t generation) {
+  if (generation != this->connection_generation_) {
+    ESP_LOGD(TAG, "WS_EVENT: Ignoring the close of an earlier connection");
+    return;
   }
-  ESP_LOGD(TAG, "WS_EVENT: DISCONNECTED event handling complete");
+  if (this->state_ == StreamState::OFF && !this->starting_) {
+    // stop_stream() or handle_error() closed it, and has already hung up.
+    ESP_LOGD(TAG, "WS_EVENT: Connection closed after the stream was stopped");
+    return;
+  }
+  if (this->connection_closed_) {
+    return;  // The close frame and the close event both report it.
+  }
+
+  if (this->state_ != StreamState::ON) {
+    ESP_LOGW(TAG, "WS_EVENT: Connection closed before the conversation started, ending it");
+    this->stop_stream();
+    return;
+  }
+
+  ESP_LOGI(TAG, "WS_EVENT: ElevenLabs closed the connection; ending the conversation once the agent stops speaking");
+  this->connection_closed_ = true;
+  this->connection_closed_ms_ = millis();
 }
 
 bool ElevenLabsStream::decode_and_play_base64_audio(const char* base64_data) {
@@ -418,6 +437,11 @@ void ElevenLabsStream::setup() {
       this->speaker_is_active_ = false;
       this->opening_line_done_ = true;
 
+      // That was the farewell. The conversation is over, not listening: loop() hangs up
+      // next, and on_end sets the LEDs to idle.
+      if (this->end_call_requested_ || this->connection_closed_) {
+        return;
+      }
 
       for (auto *trigger : this->on_listening_triggers_) {
           trigger->trigger();
@@ -499,19 +523,25 @@ void ElevenLabsStream::loop() {
                               (this->elevenlabs_speaker_ != nullptr &&
                                this->elevenlabs_speaker_->has_buffered_data());
 
-  // The agent invoked end_call. Hang up -- but only once it has stopped talking.
+  // The agent invoked end_call, or ElevenLabs closed the connection, which it does right
+  // after end_call. Hang up -- but only once the agent has stopped talking.
   //
   // Nothing did this before: end_call arrives as an agent_tool_response, which was
   // logged and discarded, so asking Jarvis to end the call did nothing on the device.
   // ElevenLabs has no "conversation ended" client event to fall back on either; the
-  // tool response is the whole signal.
-  if (this->end_call_requested_ && this->state_ == StreamState::ON) {
-    const uint32_t waited = millis() - this->end_call_requested_ms_;
-    const bool farewell_done = !agent_speaking && waited >= END_CALL_SPEECH_GRACE_MS;
+  // tool response and the close are the whole signal.
+  if ((this->end_call_requested_ || this->connection_closed_) && this->state_ == StreamState::ON) {
+    const uint32_t requested_ms =
+        this->end_call_requested_ ? this->end_call_requested_ms_ : this->connection_closed_ms_;
+    const uint32_t waited = millis() - requested_ms;
+    // The grace is for a farewell that may still be on its way. A closed connection
+    // brings no more audio, so only what is already queued is left to play.
+    const bool no_more_audio = this->connection_closed_ || waited >= END_CALL_SPEECH_GRACE_MS;
+    const bool farewell_done = !agent_speaking && no_more_audio;
     if (farewell_done || waited >= END_CALL_MAX_WAIT_MS) {
-      ESP_LOGI(TAG, "LOOP: Agent invoked end_call%s, ending conversation",
-               farewell_done ? " and has finished speaking" : " (gave up waiting for it to finish)");
-      this->end_call_requested_ = false;
+      ESP_LOGI(TAG, "LOOP: %s%s, ending conversation",
+               this->end_call_requested_ ? "Agent invoked end_call" : "ElevenLabs closed the connection",
+               farewell_done ? " and the agent has finished speaking" : " (gave up waiting for it to finish)");
       this->stop_stream();
       return;
     }
@@ -614,6 +644,8 @@ bool ElevenLabsStream::start_stream(const std::string &initial_message, uint32_t
   this->agent_has_spoken_ = false;
   this->silence_started_ms_ = 0;
   this->end_call_requested_ = false;
+  this->connection_closed_ = false;
+  const uint32_t generation = ++this->connection_generation_;
   // Event ids count up from the start of each conversation.
   this->interrupted_event_id_ = -1;
   this->opening_line_done_ = false;
@@ -669,8 +701,10 @@ bool ElevenLabsStream::start_stream(const std::string &initial_message, uint32_t
           }
         });
     },
-    [this]() { 
-      this->handle_websocket_disconnected(); 
+    // Reported on the websocket's own task, like an error, and hanging up stops and
+    // destroys the client, so it is handled on the main loop too.
+    [this, generation]() {
+      this->defer([this, generation]() { this->handle_websocket_disconnected_(generation); });
     },
     // A websocket error is reported on the websocket's own task, and handle_error
     // disconnects, which destroys the client. Done from that task, it freed the event
@@ -678,8 +712,13 @@ bool ElevenLabsStream::start_stream(const std::string &initial_message, uint32_t
     // ("Client cannot be stopped from websocket task") but the destroy went ahead, and
     // the next event-loop call asserted on freed memory and rebooted the device. That
     // is what a dropped connection did mid-reply. So handle it on the main loop.
-    [this](const std::string& err) {
-      this->defer([this, err]() { this->handle_error(err); });
+    [this, generation](const std::string& err) {
+      this->defer([this, generation, err]() {
+        // An error from a connection that was stopped and replaced must not end the new one.
+        if (generation == this->connection_generation_) {
+          this->handle_error(err);
+        }
+      });
     }
   );
   if (!connected) {
@@ -786,6 +825,7 @@ void ElevenLabsStream::stop_stream() {
   this->silence_started_ms_ = 0;
   this->response_window_ms_ = 0;
   this->end_call_requested_ = false;
+  this->connection_closed_ = false;
   this->starting_ = false;
   
   // Disconnect WebSocket client
@@ -1289,7 +1329,6 @@ void ElevenLabsStream::parse_json_message_from_buffer(uint8_t *buffer, size_t le
 void ElevenLabsStream::handle_error(const std::string &error_message) {
   ESP_LOGE(TAG, "=== ERROR HANDLER CALLED ===");
   ESP_LOGE(TAG, "ERROR: %s", error_message.c_str());
-  ESP_LOGD(TAG, "ERROR: Setting state to OFF");
   
   // Invalidate signed URL on connection errors - it might be expired
   if (error_message.find("Failed to") != std::string::npos || 
@@ -1299,12 +1338,11 @@ void ElevenLabsStream::handle_error(const std::string &error_message) {
     this->signed_url_.clear();
   }
   
-  if (this->client_) {
-    this->client_->disconnect();
-  }
-  this->starting_ = false;
-  this->end_call_requested_ = false;
-  this->set_state(StreamState::OFF);
+  // A failed or dropped connection ends the conversation, so it is hung up in full.
+  // This only disconnected and set the state to OFF, leaving the microphone running and
+  // on_end unfired -- that came from the close event, which no longer hangs up a stream
+  // that is already OFF -- so the LEDs stayed on and the wake word stayed off.
+  this->stop_stream();
   ESP_LOGD(TAG, "ERROR: Triggering error events (%zu triggers)", this->on_error_triggers_.size());
   for (auto *trigger : this->on_error_triggers_) {
     ESP_LOGD(TAG, "ERROR: Triggering error event at %p with message: '%s'", trigger, error_message.c_str());

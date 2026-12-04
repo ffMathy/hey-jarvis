@@ -8,7 +8,7 @@ paths:
 > Part of [Home Assistant Voice Firmware](home-assistant-voice-firmware.md). Paths in it are relative to `home-assistant-voice-firmware/` unless they say otherwise.
 
 The `elevenlabs_stream` component (`components/elevenlabs_stream/`) hangs up on its own
-in two cases. Each ends through `stop_stream()`, so `on_end` fires, the wake word
+in three cases. Each ends through `stop_stream()`, so `on_end` fires, the wake word
 restarts and the LEDs go idle:
 
 - **`end_call`** — the agent's system tool, received as an `agent_tool_response`. The
@@ -25,6 +25,19 @@ restarts and the LEDs go idle:
   window hangs up if nobody answers. Speech (`vad_score` ≥ 0.5) only pushes that clock
   back, and the first transcript drops it. After that the conversation behaves like a
   wake-word one.
+- **The connection closes** — ElevenLabs closes the websocket itself straight after
+  `end_call`, usually while the farewell is still queued in the speaker. A close is
+  hung up like `end_call`: `loop()` lets the queued audio play, then calls
+  `stop_stream()`. It used to only set the state to OFF and fire `on_end` from the
+  websocket's task, so the `end_call` hang-up never ran (it waits for state ON), the
+  microphone kept running, and the speaker callback turned the LEDs back to listening
+  once the farewell ended. While hanging up, the speaker callback no longer fires
+  `on_listening`.
+
+A failed or dropped connection (`handle_error`) also ends in `stop_stream()`, so the
+microphone stops, the wake word restarts and the LEDs go idle there too. Close and error
+callbacks carry their connection's number (`connection_generation_`), so a late one from
+a connection that was stopped and replaced cannot end the new conversation.
 
 The announcement window is timed on the device because ElevenLabs'
 `silence_end_call_timeout` is not an overridable setting.
@@ -34,7 +47,7 @@ The announcement window is timed on the device because ElevenLabs'
 A connection that drops mid-call ("Connection reset by peer", which ElevenLabs logs as
 `Client disconnected: 1006`) is reported as a websocket error on the websocket's own task.
 `handle_error` is deferred to the main loop, because it disconnects, and disconnecting
-destroys the client. **Never stop or destroy the websocket client from a callback it
-raised.** Done from that task, ESP-IDF refused the stop but the destroy went ahead, and
+destroys the client. A close is deferred for the same reason. **Never stop or destroy the
+websocket client from a callback it raised.** Done from that task, ESP-IDF refused the stop but the destroy went ahead, and
 the next event-loop call asserted (`spinlock_acquire ... lock->count == 0`), so a network
 blip rebooted the device.
