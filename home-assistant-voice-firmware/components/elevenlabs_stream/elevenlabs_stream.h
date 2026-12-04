@@ -54,7 +54,6 @@ public:
   bool is_running() const { return this->state_ == StreamState::ON; }
   StreamState get_state() const { return this->state_; }
   void handle_microphone_data(const std::vector<uint8_t> &data);
-  void handle_websocket_disconnected();
 
   // Speaker activity tracking
   bool is_speaker_active() const;
@@ -150,6 +149,17 @@ public:
   // response can land before the speech that accompanies it has been synthesised, and
   // hanging up on an empty buffer would cut the agent off mid-farewell.
   uint32_t end_call_requested_ms_{0};
+
+  // Set when ElevenLabs closes the connection. It does so straight after end_call, often
+  // while the farewell is still queued in the speaker, so this is hung up the same way:
+  // loop() lets what is queued play, then calls stop_stream(). Nothing else stops the
+  // microphone or fires on_end, and the LEDs stayed on, listening, after every end_call.
+  bool connection_closed_{false};
+  uint32_t connection_closed_ms_{0};
+  // Counts connections, so a close that arrives after its stream was stopped and a new
+  // one started cannot hang up the new one.
+  uint32_t connection_generation_{0};
+  void handle_websocket_disconnected_(uint32_t generation);
 
   // Triggers - simplified
   std::vector<Trigger<> *> on_start_triggers_;

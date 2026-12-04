@@ -173,6 +173,14 @@ void WebsocketClient::websocket_event_handler(void *handler_args, esp_event_base
             if (client->on_disconnected_)
                 client->on_disconnected_();
             break;
+        // The server closed the connection cleanly, as ElevenLabs does after end_call.
+        // The close frame usually reports it first; on_disconnected_ tolerates both.
+        case WEBSOCKET_EVENT_CLOSED:
+            ESP_LOGI(TAG, "WebSocket closed by the server");
+            client->websocket_connected_ = false;
+            if (client->on_disconnected_)
+                client->on_disconnected_();
+            break;
         case WEBSOCKET_EVENT_ERROR:
             ESP_LOGE(TAG, "WebSocket error occurred");
             if (client->on_error_)
